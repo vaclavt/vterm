@@ -40,7 +40,7 @@ FG_AIXTERM = {90 + i: ANSI_COLORS[8 + i] for i in range(8)}
 BG_AIXTERM = {100 + i: ANSI_COLORS[8 + i] for i in range(8)}
 
 # DECRQM answers, as wire numbers (pyte stores modes shifted << 5)
-REPORTABLE_MODES = (mo.DECAWM >> 5, mo.DECTCEM >> 5, 1000, 1002, 1003, 1004, 1006, 1049, 2004, 2026)
+REPORTABLE_MODES = (1, mo.DECAWM >> 5, mo.DECTCEM >> 5, 1000, 1002, 1003, 1004, 1006, 1049, 2004, 2026, 2031)
 
 # DEC private modes, pre-shifted into pyte's internal representation.
 # 1: DECCKM, application cursor keys (arrows send SS3)
@@ -153,6 +153,8 @@ class VtScreen(pyte.Screen):
         self._char_caches = {}
         self._char_cache = {}
         self._cache_attrs = None
+        # last printable drawn, for REP
+        self._last_char = ""
         self.history = deque(maxlen=history)
         self.alternate_buffer_mode = False
         self._sync_frame_start = 0
@@ -165,11 +167,16 @@ class VtScreen(pyte.Screen):
 
     def reset(self):
         """RIS: reset the screen along with the cursor, scrollback and caches"""
+        if self.alternate_buffer_mode:
+            # the primary screen is what a reset clears; leave the alt one behind
+            self.reset_mode(1049, private=True)
         self._default_char = Char(data=" ", fg="default", bg="default", reverse=False)
         self._sgr_cache.clear()
         self._char_caches.clear()
         self._cache_attrs = None
+        self._last_char = ""
         super().reset()
+        self.savepoints = []
         self.cursor = Cursor(0, 0)
         self.cursor_style = 0
         self.modify_other_keys = 0
@@ -376,6 +383,7 @@ class VtScreen(pyte.Screen):
                 dirty.add(cursor.y)
                 cursor.x = x + take
                 pos = end
+            self._last_char = data[-1]
             return
 
         line = buffer[cursor.y]
@@ -400,6 +408,7 @@ class VtScreen(pyte.Screen):
                 if cell is None:
                     cell = cache[char] = attrs._replace(data=char)
                 line[cursor.x] = cell
+                self._last_char = char
                 if char_width == 2 and cursor.x + 1 < columns:
                     filler = cache.get("")
                     if filler is None:
@@ -407,7 +416,10 @@ class VtScreen(pyte.Screen):
                     line[cursor.x + 1] = filler
             # a combining mark belongs to the cell before it, which may be the
             # last column of the previous row
-            elif char_width == 0 and unicodedata.combining(char):
+            # a mark: by category, not combining(), which is 0 for Thai/Indic
+            # vowel signs. Variation selectors are marks too but stay dropped:
+            # merged, VS16 would make the cell width 2 and swallow its neighbour
+            elif char_width == 0 and unicodedata.category(char)[0] == "M" and not "\ufe00" <= char <= "\ufe0f":
                 # sublime renders decomposed combining chars poorly; merge as NFC
                 pos = None
                 last = None
@@ -438,6 +450,11 @@ class VtScreen(pyte.Screen):
                 cursor.x = x if x < columns else columns
 
         self.dirty.add(cursor.y)
+
+    def repeat_character(self, count=None):
+        """REP: draw the last printable again `count` times."""
+        if self._last_char:
+            self.draw(self._last_char * (count or 1))
 
     def index(self):
         """Line feed; at the bottom of the primary screen the top row goes to scrollback."""
@@ -615,6 +632,8 @@ class VtScreen(pyte.Screen):
         elif mode == 6:
             x = min(self.cursor.x, self.columns - 1) + 1
             y = self.cursor.y + 1
+            if mo.DECOM in self.mode and self.margins:
+                y -= self.margins.top
             marker = "?" if private else ""
             self.write_process_input("\x1b[{}{};{}R".format(marker, y, x))
         elif mode == 996 and private:
@@ -632,7 +651,10 @@ class VtScreen(pyte.Screen):
     def report_mode_status(self, mode, private):
         """DECRQM: answer 1 set, 2 reset, 0 for modes we do not implement."""
         if not private:
-            self.write_process_input("\x1b[{};0$y".format(mode))
+            value = 0
+            if mode in (mo.IRM, mo.LNM):
+                value = 1 if mode in self.mode else 2
+            self.write_process_input("\x1b[{};{}$y".format(mode, value))
             return
         if mode in REPORTABLE_MODES:
             value = 1 if (mode << 5) in self.mode else 2
@@ -683,6 +705,9 @@ class VtStream(pyte.Stream):
         self.csi = dict(self.csi)
         self.csi["S"] = "scroll_up"
         self.csi["T"] = "scroll_down"
+        self.csi["b"] = "repeat_character"
+        self.csi["s"] = "save_cursor"
+        self.csi["u"] = "restore_cursor"
         self._carry = ""
         # param-string -> parsed tuple; SGR strings repeat across a whole frame
         self._params_cache = {}
@@ -746,7 +771,8 @@ class VtStream(pyte.Stream):
                         raw = match.group(1)
                         params = cache.get(raw)
                         if params is None:
-                            params = tuple(min(int(p), 9999) if p else 0 for p in raw.split(";"))
+                            # no parameters is (), not (0,): save_cursor takes none
+                            params = tuple(min(int(p), 9999) if p else 0 for p in raw.split(";")) if raw else ()
                             if len(cache) > 4096:
                                 cache.clear()
                             cache[raw] = params
@@ -805,24 +831,33 @@ class VtStream(pyte.Stream):
         escape_dispatch = create_dispatcher(self.escape)
         csi_dispatch = create_dispatcher(self.csi)
 
+        # the byte after an ESC that cut a string short: any ESC ends a string,
+        # as in xterm, or one with no ST would swallow every later sequence
+        pending = None
         while True:
-            char = yield True
+            char = (yield True) if pending is None else ESC
 
             # ESC introducer: fold the 7-bit forms onto their C1 equivalents
             if char == ESC:
-                char = yield None
+                if pending is None:
+                    char = yield None
+                else:
+                    char, pending = pending, None
                 if char == "[":
                     char = CSI_C1
                 elif char == "]":
                     char = OSC_C1
                 elif char in "PX^_":
                     # consume the payload so it never reaches the screen
-                    prev = ""
                     while True:
                         c = yield None
-                        if c == ctrl.ST_C1 or (prev == ESC and c == "\\"):
+                        if c == ESC:
+                            c = yield None
+                            if c != "\\":
+                                pending = c
                             break
-                        prev = c
+                        if c == ctrl.ST_C1:
+                            break
                     continue
                 else:
                     if char == "#":
@@ -848,13 +883,15 @@ class VtStream(pyte.Stream):
                 private = False
                 prefix = ""
                 intermediate = ""
+                # inside a `:` subparameter list, which is dropped (4:3 must not read as 43)
+                sub = False
                 while True:
                     char = yield None
                     if char == "?":
                         private = True
                     elif char in "><=":
                         prefix = char
-                    elif char in " $":
+                    elif " " <= char <= "/":
                         intermediate = char
                     elif char in ALLOWED_IN_CSI:
                         basic_dispatch[char]()
@@ -862,15 +899,17 @@ class VtStream(pyte.Stream):
                         draw(char)
                         break
                     elif char.isdigit():
-                        current += char
+                        if not sub:
+                            current += char
                     elif char == ":":
-                        # SGR subparameters, which we do not support
-                        pass
+                        sub = True
                     elif char == ";":
                         params.append(min(int(current or 0), 9999))
                         current = ""
+                        sub = False
                     else:
-                        params.append(min(int(current or 0), 9999))
+                        if current or params:
+                            params.append(min(int(current or 0), 9999))
                         self._dispatch_csi(csi_dispatch, listener, char, params, private, prefix, intermediate)
                         break
             # OSC: a code of up to 8 digits, then a payload up to MAX_OSC,
@@ -885,18 +924,19 @@ class VtStream(pyte.Stream):
                         break
 
                 payload = ""
-                if char == ";" or (char not in OSC_TERMINATORS and char != ESC):
-                    while True:
+                if char == ";":
+                    char = yield None
+                while char not in OSC_TERMINATORS:
+                    if char == ESC:
                         char = yield None
-                        if char == ESC:
-                            char += yield None
-                        if char in OSC_TERMINATORS:
-                            break
-                        if len(payload) < MAX_OSC:
-                            payload += char
-                elif char == ESC:
-                    # take the '\' of ST, so char holds the whole terminator
-                    char += yield None
+                        if char != "\\":
+                            pending = char
+                        # char holds the whole terminator, ST for a cut string
+                        char = ctrl.ST_C0
+                        break
+                    if len(payload) < MAX_OSC:
+                        payload += char
+                    char = yield None
 
                 try:
                     listener.handle_osc(int(code or 0), payload, char)

@@ -296,11 +296,12 @@ def drive(feed, need_to_render, render, data, tick):
 def run_vterm(data, tick):
     from vterm.emulator import VtScreen, VtStream
     from vterm.render import VtermRenderCommand
+    from vterm.scheme import get_scheme_manager
     from vterm.terminal import Terminal
 
     counter = collections.Counter()
     view = CountingView(counter)
-    terminal = Terminal(view)
+    terminal = Terminal(view, get_scheme_manager("default"))
     terminal.scrollback_size = SCROLLBACK
     terminal.process = FakeProcess()
     terminal.screen = VtScreen(COLUMNS, ROWS, process=terminal.process, history=SCROLLBACK)

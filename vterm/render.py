@@ -1,11 +1,13 @@
 """ Rendering the emulator screen into the Sublime view
 
 The view holds real text: scrollback above `terminal.offset`, the live screen
-window from `offset` on. Dirty rows are whole-line replaced; colors are
-add_regions overlays with scopes served by the dynamic scheme. The ST caret
+window from `offset` on. Dirty rows are whole-line replaced, and rows the view
+does not hold yet are appended in one insert; colors are add_regions overlays
+with scopes served by the dynamic scheme. The ST caret
 doubles as the terminal cursor.
 """
 import math
+from bisect import bisect_left
 from functools import lru_cache
 
 import sublime
@@ -88,8 +90,10 @@ def segment_buffer_line(buffer_line):
 
         # an orphaned wide-char filler (its first half was overwritten) still
         # occupies a column; render a space so later spans stay aligned
-        run.append(char.data or " ")
-        column += 1
+        data = char.data
+        run.append(data or " ")
+        # a cell can hold more than one code point: a mark NFC could not compose
+        column += len(data) or 1
 
     if attrs is not None:
         yield _run(run, start, column, attrs)
@@ -304,23 +308,33 @@ class VtermRenderCommand(sublime_plugin.TextCommand):
         # valid for this method only; the trim paths erase rows
         self._lastrow = self.view.rowcol(self.view.size())[0]
         if dirty_lines:
-            # history pops newest-first, so it fills the rows below `offset` backwards
             history = screen.history
             popped = len(history)
             terminal.offset += popped
             offset = terminal.offset
+            first = offset - popped
+            retired = list(history)
+            history.clear()
 
-            for line in range(popped):
-                buffer_line = history.pop()
-                self.update_line(edit, offset - line - 1, buffer_line, columns)
+            # rows the view already holds are rewritten one by one; the rest
+            # are new and go in as one insert, after those edits moved the end
+            split = min(popped, self._lastrow + 1 - first)
+            for i in range(split):
+                self.update_line(edit, first + i, retired[i], columns)
+            if split < popped:
+                self.append_rows(edit, retired[split:], columns, scrollback=True)
 
-            # after the loop: a pop edits an earlier point than the one before
-            # it, so spans measured mid-loop would be stale
-            self.archive_rows(range(offset - popped, offset))
+            # after the edits: spans measured mid-loop would be stale
+            self.archive_rows(range(first, offset))
 
-            for line in dirty_lines:
-                buffer_line = screen.buffer[line]
-                self.update_line(edit, line + offset, buffer_line, columns)
+            # screen rows past the view's end go in as one insert too
+            start = self._lastrow + 1 - offset
+            cut = bisect_left(dirty_lines, start)
+            for line in dirty_lines[:cut]:
+                self.update_line(edit, line + offset, screen.buffer[line], columns)
+            if cut < len(dirty_lines):
+                rows = range(start, dirty_lines[-1] + 1)
+                self.append_rows(edit, [screen.buffer[y] for y in rows], columns, scrollback=False)
 
     def update_line(self, edit, line, buffer_line, columns):
         """Rewrite one view row from a screen row, unless it is unchanged"""
@@ -333,7 +347,17 @@ class VtermRenderCommand(sublime_plugin.TextCommand):
         if self.state.row_cache.get(line) == rendered:
             return
         self.state.row_cache[line] = rendered
+        text, by_scope = self.row_text(segments, lf)
 
+        self.ensure_row(edit, line)
+        line_region = view.line(view.text_point(line, 0))
+        self.decolorize_line(line)
+        view.replace(edit, line_region, text)
+        # replacing a line cannot move its start
+        self.colorize_line(line, line_region.begin(), by_scope)
+
+    def row_text(self, segments, lf):
+        """The view text of a row and its colour spans by scope, as char offsets."""
         by_scope = {}
         needed = 0
         scope_of = self._scheme.scope
@@ -350,13 +374,54 @@ class VtermRenderCommand(sublime_plugin.TextCommand):
         if len(text) < needed:
             # pad only to the last coloured run, in the same edit as the text
             text += " " * (needed - len(text))
+        return text, by_scope
 
-        self.ensure_row(edit, line)
-        line_region = view.line(view.text_point(line, 0))
-        self.decolorize_line(line)
-        view.replace(edit, line_region, text)
-        # replacing a line cannot move its start
-        self.colorize_line(line, line_region.begin(), by_scope)
+    def append_rows(self, edit, buffer_lines, columns, scrollback):
+        """Add rows below the view's end in one insert.
+
+        Scrollback rows are never rewritten, so their colours go straight onto
+        the chunk keys with no per-row key for flush_chunk to merge. Screen
+        rows are coloured per row as usual; a trailing blank run the trim
+        already erased is still cached as rendered and is left out.
+        """
+        view = self.view
+        rows = [(line, list(segment_buffer_line(buffer_line)), buffer_line[columns - 1].linefeed)
+                for line, buffer_line in enumerate(buffer_lines, self._lastrow + 1)]
+        if not scrollback:
+            while rows and self.state.row_cache.get(rows[-1][0]) == rows[-1][1:]:
+                rows.pop()
+            if not rows:
+                return
+
+        point = view.size() + 1
+        texts = []
+        # scrollback: (chunk, scope) -> regions; screen: (line, start, by_scope)
+        painted = {}
+        colored = []
+        trimmed = self.state.trimmed
+        for line, segments, lf in rows:
+            self.state.row_cache[line] = (segments, lf)
+            text, by_scope = self.row_text(segments, lf)
+            texts.append(text)
+            if scrollback:
+                chunk = (line + trimmed) // CHUNK
+                for scope, spans in by_scope.items():
+                    painted.setdefault((chunk, scope), []).extend(sublime.Region(point + a, point + b) for a, b in spans)
+            elif by_scope:
+                colored.append((line, point, by_scope))
+            point += len(text) + 1
+        view.insert(edit, view.size(), "\n" + "\n".join(texts))
+        self._lastrow = rows[-1][0]
+
+        for (chunk, scope), regions in painted.items():
+            key = chunk_key(chunk, scope)
+            scopes = self.state.archived_chunks.setdefault(chunk, set())
+            if scope in scopes:
+                regions = view.get_regions(key) + regions
+            view.add_regions(key, regions, scope)
+            scopes.add(scope)
+        for line, start, by_scope in colored:
+            self.colorize_line(line, start, by_scope)
 
     def colorize_line(self, line, line_start, by_scope):
         """Lay the colour overlays for one row, one add_regions per scope."""

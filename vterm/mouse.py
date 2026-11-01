@@ -5,7 +5,9 @@ The trackpad is not handled here. On macOS it never reaches a mousemap binding
 continuous scrolling into discrete wheel events; those arrive as ordinary wheel
 notches and take the path below.
 """
+import sublime
 import sublime_plugin
+from wcwidth import wcswidth
 
 from .terminal import Terminal
 from .utils import settings
@@ -41,6 +43,7 @@ def _event_to_cell(view, terminal, event, clamp=False):
     wheel and a release still belong to the app there, a press does not."""
     pt = view.window_to_text((event["x"], event["y"]))
     row, col = view.rowcol(pt)
+    col = wcswidth(view.substr(sublime.Region(pt - col, pt)))
     row -= terminal.offset
     screen = terminal.screen
     if row < 0 or row >= screen.lines:

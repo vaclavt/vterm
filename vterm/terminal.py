@@ -2,6 +2,7 @@
 import codecs
 import logging
 import os
+import re
 import threading
 import time
 from collections import deque
@@ -39,6 +40,10 @@ IDLE_TICK = 0.2
 # update land together: vim splits every keypress into two writes a fraction of
 # a millisecond apart, and drawing between them flashes its showcmd echo
 SETTLE = 0.005
+
+# C0 controls bar tab/LF/CR, stripped from text sent as typed: a pasted
+# ESC[201~ would end the bracket early and type the rest into the app
+CONTROL_CHARS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 # frames between undo-stack clears: every render edit lands on the view's undo
 # stack, which only focus changes clear otherwise, and undo is swallowed anyway
@@ -394,7 +399,7 @@ class Terminal:
         # escape sequences go through untouched; typed and pasted text has its
         # line endings canonicalised for the app's LNM setting
         if normalized:
-            string = string.replace("\r\n", "\n")
+            string = CONTROL_CHARS.sub("", string).replace("\r\n", "\n")
             if mo.LNM in self.screen.mode:
                 string = string.replace("\n", "\r\n")
             else:
