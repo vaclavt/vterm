@@ -215,16 +215,7 @@ class VtScreen(pyte.Screen):
                 self.scroll_up(line_diff)
                 self.cursor.y -= line_diff
 
-        if columns < self.columns:
-            # leftovers past the new width would keep rendering
-            buffers = [self.buffer]
-            if self.primary_buffer.get("buffer") is not None:
-                buffers.append(self.primary_buffer["buffer"])
-            for buffer in buffers:
-                for line in buffer.values():
-                    for x in range(columns, self.columns):
-                        line.pop(x, None)
-
+        # cells past a narrower width stay, hidden by the renderer: widening restores them
         self.lines, self.columns = lines, columns
         # a shrink can leave the cursor past the new edge; x == columns keeps a pending wrap
         self.cursor.x = min(self.cursor.x, columns)
@@ -463,6 +454,14 @@ class VtScreen(pyte.Screen):
         if not self.alternate_buffer_mode and self.cursor.y == self.lines - 1 and full:
             self.push_lines_into_history(1)
         super().index()
+
+    def erase_in_line(self, how=0, private=False):
+        """EL: also drop the cells a shrink left hidden, or widening brings them back"""
+        super().erase_in_line(how, private)
+        if how in (0, 2):
+            line = self.buffer[self.cursor.y]
+            for x in [x for x in line if x >= self.columns]:
+                del line[x]
 
     def erase_in_display(self, how=0, *args, **kwargs):
         """ED: erase part of the screen.

@@ -213,21 +213,37 @@ def run_case(char_by_char):
 
 
 def run_resize_cases():
-    """Shrinking must drop cells past the new width, in both buffers: the
-    segmenter walks a line to its highest key, so leftovers keep rendering."""
+    """Shrinking hides the cells past the new width, in both buffers, and
+    widening brings them back; only an erase drops them."""
+    from vterm.render import segment_buffer_line
+
+    def text(screen):
+        return "".join(s[0] for s in segment_buffer_line(screen.buffer[0], screen.columns)).rstrip()
+
     proc, screen, stream = make(20, 3)
     feed(stream, "ABCDEFGHIJKLMNOPQRST", False)
     screen.resize(3, 10)
-    assert max(screen.buffer[0]) < 10, sorted(screen.buffer[0])
+    assert text(screen) == "ABCDEFGHIJ", text(screen)
+    screen.resize(3, 20)
+    assert text(screen) == "ABCDEFGHIJKLMNOPQRST", text(screen)
 
-    # the buffer parked by the alt screen is trimmed too, or switching back
-    # brings the stale cells with it
+    # the buffer parked by the alt screen keeps its cells too
     proc, screen, stream = make(20, 3)
     feed(stream, "PRIMARYPRIMARYPRIMAR", False)
     feed(stream, "\x1b[?1049h", False)
     screen.resize(3, 8)
     feed(stream, "\x1b[?1049l", False)
-    assert max(screen.buffer[0]) < 8, sorted(screen.buffer[0])
+    assert text(screen) == "PRIMARYP", text(screen)
+    screen.resize(3, 20)
+    assert text(screen) == "PRIMARYPRIMARYPRIMAR", text(screen)
+
+    # a row erased while narrow stays blank after widening
+    proc, screen, stream = make(20, 3)
+    feed(stream, "ABCDEFGHIJKLMNOPQRST", False)
+    screen.resize(3, 10)
+    feed(stream, "\x1b[1;1H\x1b[2K", False)
+    screen.resize(3, 20)
+    assert text(screen) == "", text(screen)
 
     # a shrink clamps the cursor; without the clamp draw() writes to rows
     # above or below the screen

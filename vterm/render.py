@@ -55,7 +55,7 @@ def is_default_run(fg, bg, style):
     return fg == "default" and bg == "default" and not style
 
 
-def segment_buffer_line(buffer_line):
+def segment_buffer_line(buffer_line, columns=None):
     """Yield (text, start, end, fg, bg, style) runs of a screen row.
 
     A run continues while the cell attributes are unchanged, so a row becomes a
@@ -64,6 +64,9 @@ def segment_buffer_line(buffer_line):
     if not buffer_line:
         return
     last_index = max(buffer_line) + 1
+    if columns:
+        # a shrink keeps the cells past the width
+        last_index = min(last_index, columns)
 
     run = []
     start = 0
@@ -340,7 +343,7 @@ class VtermRenderCommand(sublime_plugin.TextCommand):
         """Rewrite one view row from a screen row, unless it is unchanged"""
         view = self.view
         lf = buffer_line[columns - 1].linefeed
-        segments = list(segment_buffer_line(buffer_line))
+        segments = list(segment_buffer_line(buffer_line, columns))
         # the dirty set is a repaint hint, not a diff: most dirty rows come
         # back identical, and rewriting one costs an edit plus its region churn
         rendered = (segments, lf)
@@ -385,7 +388,7 @@ class VtermRenderCommand(sublime_plugin.TextCommand):
         already erased is still cached as rendered and is left out.
         """
         view = self.view
-        rows = [(line, list(segment_buffer_line(buffer_line)), buffer_line[columns - 1].linefeed)
+        rows = [(line, list(segment_buffer_line(buffer_line, columns)), buffer_line[columns - 1].linefeed)
                 for line, buffer_line in enumerate(buffer_lines, self._lastrow + 1)]
         if not scrollback:
             while rows and self.state.row_cache.get(rows[-1][0]) == rows[-1][1:]:
